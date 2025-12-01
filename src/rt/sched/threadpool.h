@@ -26,12 +26,17 @@ namespace verona::rt
 
   using namespace snmalloc;
 
+  template<typename T>
+  class SchedulerThreadBase;
+
   // Threadpool instantiated with <SchedulerThread<Cown>, Cown>
+
   template<class T>
   class ThreadPool
   {
   private:
     friend T;
+    friend class SchedulerThreadBase<T>;
     friend void verona::rt::yield();
 
     static constexpr uint64_t TSC_PAUSE_SLOP = 1'000'000;
@@ -220,8 +225,9 @@ namespace verona::rt
         T* t = new T;
         t->systematic_id = count;
 #ifdef USE_SYSTEMATIC_TESTING
-        t->local_systematic =
-          Systematic::create_systematic_thread(t->systematic_id);
+        if (T::EnableSystematic)
+          t->local_systematic =
+            Systematic::create_systematic_thread(t->systematic_id);
 #endif
         threads.add_free(t);
       }

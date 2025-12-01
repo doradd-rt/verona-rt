@@ -29,17 +29,39 @@ namespace verona::rt
    * previous one has been dequeued or stolen, once more work is scheduled on
    * the scheduler thread.
    */
-  class SchedulerThread
+  /**
+   * Base class for all threads that have a systematic ID.
+   * This allows logging to identify threads regardless of which pool they
+   * belong to.
+   */
+  class SystematicThread
   {
   public:
     /// Friendly thread identifier for logging information.
     size_t systematic_id = 0;
 
-  private:
-    using Scheduler = ThreadPool<SchedulerThread>;
+    static SystematicThread*& local()
+    {
+      static thread_local SystematicThread* t = nullptr;
+      return t;
+    }
+
+  protected:
+    ~SystematicThread() = default;
+  };
+
+  /**
+   * Base class for scheduler threads to reduce code duplication.
+   */
+  template<typename Derived>
+  class SchedulerThreadBase : public SystematicThread
+  {
+  public:
+  protected:
+    using Scheduler = ThreadPool<Derived>;
     friend Scheduler;
-    friend DLList<SchedulerThread>;
-    friend SchedulerList<SchedulerThread>;
+    friend DLList<Derived>;
+    friend SchedulerList<Derived>;
 
     template<typename Owner>
     friend class Noticeboard;
@@ -48,10 +70,10 @@ namespace verona::rt
 
     Core* core = nullptr;
 #ifdef USE_SYSTEMATIC_TESTING
-    friend class ThreadSyncSystematic<SchedulerThread>;
+    friend class ThreadSyncSystematic<Derived>;
     Systematic::Local* local_systematic{nullptr};
 #else
-    friend class ThreadSync<SchedulerThread>;
+    friend class ThreadSync<Derived>;
     LocalSync local_sync{};
 #endif
 
@@ -65,16 +87,17 @@ namespace verona::rt
     bool running = true;
 
     /// SchedulerList pointers.
-    SchedulerThread* prev = nullptr;
-    SchedulerThread* next = nullptr;
+    Derived* prev = nullptr;
+    Derived* next = nullptr;
 
-    SchedulerThread()
+    SchedulerThreadBase(const char* name)
     {
-      Logging::cout() << "Scheduler Thread created" << Logging::endl;
+      Logging::cout() << name << " created" << Logging::endl;
     }
 
-    ~SchedulerThread() {}
+    ~SchedulerThreadBase() {}
 
+  public:
     void set_core(Core* core)
     {
       this->core = core;
@@ -113,7 +136,7 @@ namespace verona::rt
     }
 
     template<typename... Args>
-    static void run(SchedulerThread* t, void (*startup)(Args...), Args... args)
+    static void run(Derived* t, void (*startup)(Args...), Args... args)
     {
       t->run_inner(startup, args...);
     }
@@ -191,14 +214,16 @@ namespace verona::rt
     {
       startup(args...);
 
-      Scheduler::local() = this;
+      SystematicThread::local() = this;
+      Scheduler::local() = static_cast<Derived*>(this);
       alloc = &ThreadAlloc::get();
       assert(core != nullptr);
       victim = core->next;
       core->servicing_threads++;
 
 #ifdef USE_SYSTEMATIC_TESTING
-      Systematic::attach_systematic_thread(local_systematic);
+      if (Derived::EnableSystematic)
+        Systematic::attach_systematic_thread(local_systematic);
 #endif
       size_t batch = BATCH_SIZE;
       Work* work;
@@ -222,11 +247,13 @@ namespace verona::rt
         }
       }
 
-      Systematic::finished_thread();
+      if (Derived::EnableSystematic)
+        Systematic::finished_thread();
 
       // Reset the local thread pointer as this physical thread could be reused
       // for a different SchedulerThread later.
       Scheduler::local() = nullptr;
+      SystematicThread::local() = nullptr;
     }
 
     Work* try_steal()
@@ -319,6 +346,30 @@ namespace verona::rt
     }
   };
 
+  /**
+   * There is typically one scheduler thread pinned to each physical CPU core.
+   * Each scheduler thread is responsible for running cowns in its queue and
+   * periodically stealing cowns from the queues of other scheduler threads.
+   * This periodic work stealing is done to fairly distribute work across the
+   * available scheduler threads. The period of work stealing for fairness is
+   * determined by a single token cown that will be dequeued once all cowns
+   * before it have been run. The removal of the token cown from the queue
+   * occurs at a rate inversely proportional to the amount of cowns pending work
+   * on that thread. A scheduler thread will enqueue a new token, if its
+   * previous one has been dequeued or stolen, once more work is scheduled on
+   * the scheduler thread.
+   */
+  class SchedulerThread : public SchedulerThreadBase<SchedulerThread>
+  {
+  private:
+    friend class SchedulerThreadBase<SchedulerThread>;
+    friend class ThreadPool<SchedulerThread>;
+
+    static constexpr bool EnableSystematic = true;
+
+    SchedulerThread() : SchedulerThreadBase("Scheduler Thread") {}
+  };
+
   using Scheduler = ThreadPool<SchedulerThread>;
 } // namespace verona::rt
 
@@ -331,7 +382,7 @@ namespace Logging
 #if defined(USE_SYSTEMATIC_TESTING) || defined(USE_FLIGHT_RECORDER)
     static std::atomic<size_t> external_id_source = 1;
     static thread_local size_t external_id = 0;
-    auto s = verona::rt::Scheduler::local();
+    auto s = verona::rt::SystematicThread::local();
     if (s != nullptr)
     {
       std::stringstream ss;
